@@ -30,6 +30,12 @@ static std::vector<std::string> split(const std::string& s, char d){
 }
 
 struct Brand { std::string name; std::string domain; };
+// Undo look-alike digit substitutions: facebo0k -> facebook, paypa1 -> paypal.
+static std::string normalizeDigits(std::string s){
+    for(char& c : s){ if(c=='0') c='o'; else if(c=='1') c='l'; else if(c=='3') c='e';
+                      else if(c=='4') c='a'; else if(c=='5') c='s'; else if(c=='7') c='t'; }
+    return s;
+}
 
 static std::string hostOf(const std::string& url){
     std::string u = lower(url);
@@ -71,40 +77,89 @@ static Result analyze(const std::string& url,
     if(blocklist.count(host) || blocklist.count(reg)){ r.score = 100; r.reasons.push_back("+100 domain is on the known-scam blocklist"); }
     bool official = false;
     for(auto& b: brands) if(reg == b.domain) official = true;
+    // official short/regional/infrastructure domains (fb.com is Meta's own)
+    const std::unordered_set<std::string> officialExtra = {
+        "fb.com","meta.com","messenger.com","google.co.in","googlemail.com",
+        "googleusercontent.com","youtube-nocookie.com","amazon.in","amazonaws.com",
+        "microsoftonline.com","live.com","outlook.com","whatsapp.net",
+        "telegram.me","steamcommunity.com","sbicard.com","hdfc.com","icici.com"};
+    if(officialExtra.count(reg)) official = true;
     if(official){ r.reasons.push_back("+0 official domain of a protected brand"); r.verdict = "SAFE";
         if(r.score < 100) r.score = std::min(r.score, 5); return r; }
 
     // typosquatting: registrable stem (or any '-'-separated token of it) similar
     // to a brand but not the official domain
     std::string stem = brandStem(reg);
+    std::string normStem = normalizeDigits(stem);
     std::vector<std::string> tokens = split(stem, '-');
+    std::vector<std::string> normTokens = split(normStem, '-');
+    const std::vector<std::string> suspicious = {"fake","login","verify","secure","update","kyc",
+        "reward","free","gift","claim","support","helpdesk","official","account","alert",
+        "suspended","blocked","refund","prize","winner","bonus","billing","wallet"};
+    std::string suspiciousHit;
+    for(auto& w: suspicious) if(stem.find(w) != std::string::npos){ suspiciousHit = w; break; }
     bool brandHit = false;
     for(auto& b: brands){
         std::string bstem = brandStem(b.domain);
-        if((int)bstem.size() < 4) continue;
-        int d = lev(stem, bstem);
-        if(stem != bstem && d <= 2){
-            add(45, "domain imitates brand '" + b.name + "' (edit distance " + std::to_string(d) + " from " + b.domain + ")");
+        if(normStem != stem && normStem.find(bstem) != std::string::npos){
+            add(60, "domain imitates brand '" + b.name + "' with digit substitution (not " + b.domain + ")");
             brandHit = true; break;
         }
         if(stem.find(bstem) != std::string::npos && stem != bstem){
-            add(35, "domain contains brand name '" + b.name + "' but is not " + b.domain);
+            add(55, "domain contains brand name '" + b.name + "' but is not " + b.domain);
             brandHit = true; break;
         }
-        for(auto& tok: tokens){
+        if(stem.size() >= 4 && bstem.size() >= 4 && stem != bstem && lev(normStem, bstem) <= 2){
+            add(50, "domain imitates brand '" + b.name + "' (edit distance " + std::to_string(lev(normStem, bstem)) + " from " + b.domain + ")");
+            brandHit = true; break;
+        }
+        for(size_t i = 0; i < tokens.size(); i++){
+            const std::string& tok = tokens[i]; const std::string& ntok = normTokens[i];
             if(tok.size() < 4) continue;
-            int td = lev(tok, bstem);
-            if(tok != bstem && td <= 2){
-                add(45, "domain token '" + tok + "' imitates brand '" + b.name + "' (edit distance " + std::to_string(td) + ")");
+            if(ntok != tok && ntok.find(bstem) != std::string::npos){
+                add(60, "domain token '" + tok + "' imitates brand '" + b.name + "' with digit substitution");
                 brandHit = true; break;
             }
-            if(bstem.find(tok) != std::string::npos && tok != bstem){
-                add(35, "domain token '" + tok + "' is part of brand '" + b.name + "' but domain is not " + b.domain);
+            if(tok.find(bstem) != std::string::npos && tok != bstem){
+                add(55, "domain token '" + tok + "' contains brand name '" + b.name + "' but domain is not " + b.domain);
+                brandHit = true; break;
+            }
+            if(bstem.size() >= 4 && tok != bstem && lev(ntok, bstem) <= 2){
+                add(50, "domain token '" + tok + "' imitates brand '" + b.name + "'");
                 brandHit = true; break;
             }
         }
         if(brandHit) break;
     }
+    // brand abbreviation hidden in the domain: fakefb, fb-login, insta-verify
+    if(!brandHit){
+        const std::vector<std::pair<std::string,std::string>> aliases = {
+            {"fb","facebook"}, {"insta","instagram"}, {"gpay","google pay"}, {"hdfc","hdfc bank"}, {"icici","icici bank"}};
+        for(auto& [alias, brand] : aliases){
+            bool tokenHit = std::find(tokens.begin(), tokens.end(), alias) != tokens.end();
+            if(tokenHit || (stem.find(alias) != std::string::npos && !suspiciousHit.empty())){
+                add(55, "domain uses '" + alias + "' (" + brand + " abbreviation) but is not an official " + brand + " domain");
+                brandHit = true; break;
+            }
+        }
+    }
+    // brand name as a subdomain of an unrelated domain: facebook.evil.com
+    if(host.size() > reg.size() + 1 && host.compare(host.size() - reg.size(), reg.size(), reg) == 0){
+        std::string sub = host.substr(0, host.size() - reg.size() - 1);
+        for(auto& label : split(sub, '.')){
+            for(auto& tok : split(label, '-')){
+                std::string hit;
+                for(auto& b: brands) if(tok == b.name || tok.find(b.name) != std::string::npos) hit = b.name;
+                if(tok == "fb" || tok == "insta" || tok == "gpay") hit = tok;
+                if(!hit.empty()){ add(65, "brand '" + hit + "' used as subdomain of unrelated domain '" + reg + "'"); brandHit = true; break; }
+            }
+            if(brandHit) break;
+        }
+    }
+    if(brandHit && !suspiciousHit.empty())
+        add(20, "suspicious word '" + suspiciousHit + "' combined with brand impersonation");
+    else if(!brandHit && stem.find("fake") != std::string::npos)
+        add(30, "domain contains the word 'fake'");
     // brand name hidden in the userinfo part (before '@') — classic deception
     {
         std::string noScheme2 = u; size_t pp = u.find("://"); if(pp!=std::string::npos) noScheme2 = u.substr(pp+3);
@@ -130,7 +185,7 @@ static Result analyze(const std::string& url,
     std::string tld = parts.empty()? "" : parts.back();
     const std::unordered_set<std::string> risky = {"xyz","top","click","buzz","live","club","site","online","fun","icu","work"};
     if(risky.count(tld)) add(10, "high-abuse TLD (." + tld + ")");
-    const std::vector<std::string> kw = {"verify","login","secure","bonus","free","claim","prize","wallet","kyc","update","billing","refund","winner"};
+    const std::vector<std::string> kw = {"verify","login","secure","bonus","free","claim","prize","wallet","kyc","update","billing","refund","winner","fake","reward","gift","support","helpdesk"};
     int kwHits = 0; for(auto& k: kw) if(u.find(k)!=std::string::npos) kwHits++;
     if(kwHits) add(std::min(20, kwHits*7), "scam keywords in URL (" + std::to_string(kwHits) + " found)");
     int digits = 0; for(char c: stem) if(std::isdigit((unsigned char)c)) digits++;

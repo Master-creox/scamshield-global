@@ -19,3 +19,4 @@ paytm paytm.com
 phonepe phonepe.com
 flipkart flipkart.com
 steam steampowered.com
+gmail gmail.com

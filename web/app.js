@@ -8,8 +8,25 @@ const BRANDS = {
   whatsapp: "whatsapp.com", telegram: "telegram.org", binance: "binance.com",
   coinbase: "coinbase.com", sbi: "sbi.co.in", hdfcbank: "hdfcbank.com",
   icicibank: "icicibank.com", paytm: "paytm.com", phonepe: "phonepe.com",
-  flipkart: "flipkart.com", steam: "steampowered.com",
+  flipkart: "flipkart.com", steam: "steampowered.com", gmail: "gmail.com",
 };
+// Official domains beyond each brand's main domain (short domains, regional
+// domains, well-known infrastructure domains). fb.com is Meta's own short
+// domain and must stay SAFE; fakefb.com is not official and must not.
+const OFFICIAL_DOMAINS = new Set([
+  ...Object.values(BRANDS),
+  "fb.com", "meta.com", "messenger.com", "google.co.in", "googlemail.com",
+  "googleusercontent.com", "youtube-nocookie.com", "amazon.in", "amazonaws.com",
+  "microsoftonline.com", "live.com", "outlook.com", "whatsapp.net",
+  "telegram.me", "steamcommunity.com", "sbicard.com", "hdfc.com", "icici.com",
+]);
+// Short brand abbreviations scammers hide inside domains (fakefb, insta-login).
+// A short alias only counts when combined with a suspicious word or as its own
+// hyphen token, so innocent domains containing those letters stay safe.
+const BRAND_ALIASES = { fb: "facebook", insta: "instagram", gpay: "google pay", hdfc: "hdfc bank", icici: "icici bank" };
+const SUSPICIOUS_WORDS = ["fake","login","verify","secure","update","kyc","reward",
+  "free","gift","claim","support","helpdesk","official","account","alert",
+  "suspended","blocked","refund","prize","winner","bonus","billing","wallet"];
 const BLOCKLIST = new Set([
   "google-security-check.xyz", "paypa1-secure.top", "free-iphone-winner.click",
   "amazon-prize-claim.buzz", "bank-kyc-update-now.xyz", "crypto-double-return.top",
@@ -17,7 +34,7 @@ const BLOCKLIST = new Set([
   "irs-tax-refund-fast.top", "steam-free-nitro.click",
 ]);
 const RISKY_TLDS = new Set(["xyz", "top", "click", "buzz", "live", "club", "site", "online", "fun", "icu", "work"]);
-const URL_KEYWORDS = ["verify","login","secure","bonus","free","claim","prize","wallet","kyc","update","billing","refund","winner"];
+const URL_KEYWORDS = ["verify","login","secure","bonus","free","claim","prize","wallet","kyc","update","billing","refund","winner","fake","reward","gift","support","helpdesk"];
 
 function levenshtein(a, b) {
   let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
@@ -28,6 +45,12 @@ function levenshtein(a, b) {
     prev = cur;
   }
   return prev[b.length];
+}
+
+// Undo look-alike digit substitutions: facebo0k -> facebook, paypa1 -> paypal.
+function normalizeDigits(s) {
+  return s.replace(/0/g,"o").replace(/1/g,"l").replace(/3/g,"e")
+          .replace(/4/g,"a").replace(/5/g,"s").replace(/7/g,"t");
 }
 
 function registrable(host) {
@@ -53,21 +76,66 @@ function analyzeUrl(rawUrl) {
   if (BLOCKLIST.has(host) || BLOCKLIST.has(reg)) {
     return { score: 100, verdict: "SCAM / HIGH RISK", reasons: ["+100 domain is on the known-scam blocklist"] };
   }
-  if (Object.values(BRANDS).includes(reg))
+  if (OFFICIAL_DOMAINS.has(reg))
     return { score: 2, verdict: "SAFE", reasons: ["+0 official domain of a protected brand"] };
 
   const stem = reg.split(".")[0];
+  const normStem = normalizeDigits(stem);
   const tokens = stem.split("-");
+  const normTokens = normStem.split("-");
+  const suspiciousHits = SUSPICIOUS_WORDS.filter(w => stem.includes(w));
+  let brandHit = false;
   outer:
   for (const [brand, domain] of Object.entries(BRANDS)) {
-    if (stem !== brand && levenshtein(stem, brand) <= 2) { add(45, `domain imitates brand '${brand}' (not ${domain})`); break; }
-    if (stem !== brand && stem.includes(brand)) { add(35, `domain contains brand name '${brand}' but is not ${domain}`); break; }
-    for (const tok of tokens) {
+    const bstem = domain.split(".")[0];
+    // digit-substitution imitation: facebo0k / paypa1 / g00gle
+    if (normStem !== stem && normStem.includes(bstem)) {
+      add(60, `domain imitates brand '${brand}' with digit substitution (not ${domain})`); brandHit = true; break;
+    }
+    if (stem !== bstem && stem.includes(bstem)) {
+      add(55, `domain contains brand name '${brand}' but is not ${domain}`); brandHit = true; break;
+    }
+    if (stem.length >= 4 && bstem.length >= 4 && stem !== bstem && levenshtein(normStem, bstem) <= 2) {
+      add(50, `domain imitates brand '${brand}' (not ${domain})`); brandHit = true; break;
+    }
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i], ntok = normTokens[i];
       if (tok.length < 4) continue;
-      if (tok !== brand && levenshtein(tok, brand) <= 2) { add(45, `domain token '${tok}' imitates brand '${brand}'`); break outer; }
-      if (tok !== brand && brand.includes(tok)) { add(35, `domain token '${tok}' is part of brand '${brand}' but domain is not ${domain}`); break outer; }
+      if (ntok !== tok && ntok.includes(bstem)) {
+        add(60, `domain token '${tok}' imitates brand '${brand}' with digit substitution`); brandHit = true; break outer;
+      }
+      if (tok !== bstem && tok.includes(bstem)) {
+        add(55, `domain token '${tok}' contains brand name '${brand}' but domain is not ${domain}`); brandHit = true; break outer;
+      }
+      if (bstem.length >= 4 && tok !== bstem && levenshtein(ntok, bstem) <= 2) {
+        add(50, `domain token '${tok}' imitates brand '${brand}'`); brandHit = true; break outer;
+      }
     }
   }
+  // brand abbreviation hidden in the domain: fakefb, fb-login, insta-verify
+  if (!brandHit) {
+    for (const [alias, brand] of Object.entries(BRAND_ALIASES)) {
+      if (tokens.includes(alias) || (stem.includes(alias) && suspiciousHits.length)) {
+        add(55, `domain uses '${alias}' (${brand} abbreviation) but is not an official ${brand} domain`);
+        brandHit = true; break;
+      }
+    }
+  }
+  // brand name as a subdomain of an unrelated domain: facebook.evil.com
+  const sub = host.endsWith("." + reg) ? host.slice(0, -(reg.length + 1)) : "";
+  if (sub) {
+    const labels = sub.split(/[.-]/);
+    for (const label of labels) {
+      const hit = Object.keys(BRANDS).find(b => label === b || label.includes(b))
+               || Object.keys(BRAND_ALIASES).find(a => label === a);
+      if (hit) { add(65, `brand '${hit}' used as subdomain of unrelated domain '${reg}'`); brandHit = true; break; }
+    }
+  }
+  // suspicious word combined with a brand/alias is the classic scam pattern
+  if (brandHit && suspiciousHits.length)
+    add(20, `suspicious word '${suspiciousHits[0]}' combined with brand impersonation`);
+  else if (!brandHit && stem.includes("fake"))
+    add(30, "domain contains the word 'fake'");
   const noScheme = lower.replace(/^https?:\/\//, "");
   const at = noScheme.indexOf("@"), slash = noScheme.indexOf("/");
   if (at !== -1 && (slash === -1 || at < slash)) {
