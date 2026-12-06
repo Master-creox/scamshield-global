@@ -1,4 +1,6 @@
 <h1 align="center">🛡️ ScamShield Global</h1>
+
+**Live demo:** https://master-creox.github.io/scamshield-global/
 <h3 align="center">Multi-Layer Scam Protection — in C++, Java, JavaScript & HTML</h3>
 
 <p align="center">
